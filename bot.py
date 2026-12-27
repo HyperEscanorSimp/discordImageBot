@@ -462,6 +462,33 @@ async def ddgs_images(query: str, want: int) -> list[str]:
     return [r["image"] for r in res]
 
 
+async def ddgs_gifs(query: str, want: int) -> list[str]:
+    """Query several image-search providers exposed by DDGS."""
+    def run():
+        from ddgs import DDGS
+
+        results: list[str] = []
+        seen: set[str] = set()
+        backends = ("google", "yandex", "yahoo", "brave", "duckduckgo", "bing")
+        for backend in backends:
+            try:
+                found = DDGS().images(f"{query} gif", max_results=want, backend=backend)
+                for item in found:
+                    url = item.get("image")
+                    if url and url not in seen:
+                        seen.add(url)
+                        results.append(url)
+            except Exception as e:
+                log.info("ddgs GIF backend %s failed: %s", backend, str(e)[:150])
+        return results
+
+    try:
+        return await asyncio.to_thread(run)
+    except Exception as e:
+        log.info("ddgs GIF search failed: %s", e)
+        return []
+
+
 async def commons_search(query: str, want: int, gifs_only: bool = False) -> list[str]:
     s = await session()
     q = f"{query} filemime:image/gif" if gifs_only else f"{query} filetype:bitmap|drawing"
@@ -564,9 +591,19 @@ async def image_candidates(query: str, want: int) -> AsyncIterator[str]:
 async def gif_candidates(query: str, want: int) -> AsyncIterator[str]:
     seen = set()
     q = query if "gif" in query.lower() else f"{query} gif"
-    for source in (lambda: bing_images(q, want, gifs_only=True), lambda: tenor_gifs(query, want),
-                   lambda: commons_search(query, want, gifs_only=True)):
-        for u in await source():
+    sources = (
+        ddgs_gifs(query, want),
+        bing_images(q, want, gifs_only=True),
+        tenor_gifs(query, want),
+        commons_search(query, want, gifs_only=True),
+    )
+    # Run every source rather than treating later providers as fallbacks.
+    results = await asyncio.gather(*sources, return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            log.info("GIF source failed: %s", result)
+            continue
+        for u in result:
             if u not in seen:
                 seen.add(u)
                 yield u

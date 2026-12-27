@@ -23,7 +23,7 @@ python bot.py
 
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
-- `/search` — Search and post images or GIFs. Optional `type` (`Images` or `GIFs`) and `count`.
+- `/search` — Search and post images or GIFs. GIF searches query Google, Yandex, Yahoo, Brave, DuckDuckGo, Bing, Tenor, and Wikimedia Commons. Optional `type` (`Images` or `GIFs`) and `count`.
 
 ## Automatic checks and updates
 
