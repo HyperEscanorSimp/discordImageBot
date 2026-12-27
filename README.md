@@ -23,7 +23,7 @@ python bot.py
 
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
-- `/search` — Search and post images, GIFs, or videos. Image and GIF searches query the general providers plus DeviantArt, Rule34, Gelbooru, Danbooru, e621, Yande.re, Konachan, Safebooru, Xbooru, Realbooru, TBIB, and HypnoHub; video searches query Rule34, Rule34Video, Gelbooru, Danbooru, e621, Yande.re, Konachan, Xbooru, Realbooru, TBIB, HypnoHub, PMVHaven, and YouTube and upload the downloaded files. Failed optional sources are skipped and reported in a compact summary. Optional `type` (`Images`, `GIFs`, or `Videos`) and `count` (1–20).
+- `/search` — Search and post SFW images, GIFs, or videos. Image and GIF searches query DuckDuckGo/Bing through `ddgs`, Bing, Wikimedia Commons, and DeviantArt, plus Tenor for GIFs. Video searches query YouTube and upload the downloaded files. Searches use safe search and skip NSFW results. Failed sources are skipped and reported in a compact summary. Optional `type` (`Images`, `GIFs`, or `Videos`) and `count` (1–20).
 
 ## Automatic checks and updates
 
@@ -42,4 +42,4 @@ python3 check_bot.py bot.py
 POLL_INTERVAL=120 ./auto_update.sh
 ```
 
-- `.github/workflows/check.yml` — GitHub Actions workflow that runs `python3 check_bot.py bot.py` on every push to `main` and on every pull request.
+- `.github/workflows/check.yml` — GitHub Actions workflow that runs `python3 check_bot.py bot.py` and the offline search tests in `test_search.py` on every push to `main` and on every pull request.
