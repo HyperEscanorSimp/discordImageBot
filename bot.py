@@ -123,6 +123,46 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def media_size_allowed(value) -> bool:
+    """Accept unknown sizes; reject only metadata that exceeds Discord's limit."""
+    try:
+        return value is None or int(value) <= MAX_BYTES
+    except (TypeError, ValueError):
+        return True
+
+
+VIDEO_EXTENSIONS = {"mp4", "webm", "mov", "m4v", "avi", "mkv", "wmv"}
+BOORU_SEARCH_POOL = 250
+
+
+def video_format(data: bytes, content_type: str = "") -> Optional[str]:
+    """Identify common video containers before attaching downloaded bytes."""
+    ctype = (content_type or "").split(";", 1)[0].lower()
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm" if "webm" in ctype else "mkv"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+        return "avi"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12].lower()
+        return "mov" if brand in {b"qt  ", b"mjp2"} else "mp4"
+    return None
+
+
+def is_youtube_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def is_rule34video_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return host == "rule34video.com" or host.endswith(".rule34video.com")
+
+
+def is_pmvhaven_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    return host == "pmvhaven.com" or host.endswith(".pmvhaven.com")
+
+
 db = PostedDB(DB_PATH)
 scanned_channels: set[int] = set()
 channel_locks: dict[int, asyncio.Lock] = {}
@@ -310,6 +350,52 @@ class Poster:
         return await self.consider_bytes(data, norm, require_gif=require_gif, filter_small=filter_small,
                                          extra_norm=final_norm)
 
+    async def consider_video_url(self, url: str) -> bool:
+        if self.done:
+            return False
+        norm = normalize_url(url)
+        if norm in self.seen_url or db.has_url(self.channel_id, norm):
+            self.duplicates += 1
+            return False
+        self.seen_url.add(norm)
+        try:
+            if is_youtube_url(url) or is_rule34video_url(url) or is_pmvhaven_url(url):
+                data = await download_external_video(url)
+                content_type = "video/mp4"
+                final_norm = norm
+            else:
+                data, content_type, final = await safe_fetch(url)
+                final_norm = normalize_url(final)
+        except Exception as e:
+            log.info("video download failed %s: %s", url[:120], e)
+            self.skipped_bad += 1
+            return False
+        if final_norm != norm and db.has_url(self.channel_id, final_norm):
+            self.duplicates += 1
+            return False
+        if len(data) > MAX_BYTES:
+            self.skipped_bad += 1
+            return False
+        detected_extension = video_format(data, content_type)
+        if detected_extension is None:
+            self.skipped_bad += 1
+            return False
+        sha = sha256_bytes(data)
+        if sha in self.seen_sha or db.has_sha(self.channel_id, sha):
+            self.duplicates += 1
+            return False
+        self.seen_sha.add(sha)
+        idx = self.posted + len(self.batch) + 1
+        extension = detected_extension
+        self.batch.append(Media(data, f"video_{idx}.{extension}", norm, sha))
+        if final_norm != norm:
+            self.seen_url.add(final_norm)
+            self._extra = getattr(self, "_extra", {})
+            self._extra[sha] = final_norm
+        if len(self.batch) >= BATCH:
+            await self.flush()
+        return True
+
     async def consider_bytes(self, data: bytes, norm: str, require_gif: bool = False, filter_small: bool = False,
                              extra_norm: Optional[str] = None, filename_prefix: str = "media") -> bool:
         if self.done:
@@ -371,6 +457,8 @@ class Poster:
         parts = [f"Posted {self.posted} {label}."]
         if self.posted < self.target:
             parts.append(f"Requested {self.target}; ran out of usable unique results.")
+        if self.skipped_bad:
+            parts.append(f"Skipped {self.skipped_bad} invalid, oversized, or unavailable result{'s' if self.skipped_bad != 1 else ''}.")
         if self.duplicates:
             parts.append(f"Skipped {self.duplicates} duplicate{'s' if self.duplicates != 1 else ''} already in this channel.")
         parts.extend(self.notes)
@@ -457,8 +545,9 @@ async def ddgs_images(query: str, want: int) -> list[str]:
     try:
         res = await asyncio.to_thread(run)
     except Exception as e:
-        log.info("ddgs failed: %s", e)
-        return []
+        raise RuntimeError(f"DDGS image search failed: {str(e)[:120]}") from e
+    if not res:
+        raise RuntimeError("DDGS image search returned no results")
     return [r["image"] for r in res]
 
 
@@ -483,10 +572,12 @@ async def ddgs_gifs(query: str, want: int) -> list[str]:
         return results
 
     try:
-        return await asyncio.to_thread(run)
+        results = await asyncio.to_thread(run)
     except Exception as e:
-        log.info("ddgs GIF search failed: %s", e)
-        return []
+        raise RuntimeError(f"DDGS GIF search failed: {str(e)[:120]}") from e
+    if not results:
+        raise RuntimeError("DDGS GIF search returned no results")
+    return results
 
 
 async def commons_search(query: str, want: int, gifs_only: bool = False) -> list[str]:
@@ -503,10 +594,11 @@ async def commons_search(query: str, want: int, gifs_only: bool = False) -> list
         try:
             async with s.get("https://commons.wikimedia.org/w/api.php", params=params,
                              headers={"User-Agent": "OverseerMediaBot/1.0 (Discord media bot)"}) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
                 data = await r.json(content_type=None)
         except Exception as e:
-            log.info("commons failed: %s", e)
-            break
+            raise RuntimeError(f"Wikimedia Commons: {str(e)[:120]}") from e
         pages = (data.get("query") or {}).get("pages") or {}
         if not pages:
             break
@@ -522,6 +614,8 @@ async def commons_search(query: str, want: int, gifs_only: bool = False) -> list
         if "continue" not in data:
             break
         offset = data["continue"].get("gsroffset", offset + 50)
+    if not urls:
+        raise RuntimeError("Wikimedia Commons returned no results")
     return urls
 
 
@@ -537,10 +631,11 @@ async def bing_images(query: str, want: int, gifs_only: bool = False) -> list[st
             params["qft"] = "+filterui:photo-animatedgif"
         try:
             async with s.get("https://www.bing.com/images/async", params=params) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
                 text = await r.text()
         except Exception as e:
-            log.info("bing failed: %s", e)
-            break
+            raise RuntimeError(f"Bing image search: {str(e)[:120]}") from e
         found = 0
         for m in re.findall(r'class="iusc"[^>]*m="([^"]+)"', text):
             try:
@@ -552,12 +647,12 @@ async def bing_images(query: str, want: int, gifs_only: bool = False) -> list[st
             if not u or u in seen:
                 continue
             seen.add(u)
-            if gifs_only and ".gif" not in u.lower():
-                continue
             urls.append(u)
         if found == 0:
             break
         first += 35
+    if not urls:
+        raise RuntimeError("Bing image search returned no results")
     return urls
 
 
@@ -567,46 +662,355 @@ async def tenor_gifs(query: str, want: int) -> list[str]:
     try:
         async with s.get(f"https://tenor.com/search/{quote_plus(slug)}-gifs") as r:
             if r.status != 200:
-                return []
+                raise RuntimeError(f"HTTP {r.status}")
             text = await r.text()
     except Exception as e:
-        log.info("tenor failed: %s", e)
-        return []
+        raise RuntimeError(f"Tenor: {str(e)[:120]}") from e
     urls = []
     for u in re.findall(r'https://media[0-9]?\.tenor\.com/[^"\\\s]+\.gif', text):
         if u not in urls:
             urls.append(u)
+    if not urls:
+        raise RuntimeError("Tenor returned no direct GIF URLs")
     return urls[:want]
 
 
-async def image_candidates(query: str, want: int) -> AsyncIterator[str]:
+async def deviantart_gifs(query: str, want: int) -> list[str]:
+    """Extract image CDN URLs from DeviantArt's public search page."""
+    s = await session()
+    try:
+        async with s.get(
+            "https://www.deviantart.com/search",
+            params={"q": f"{query} gif"},
+            headers={"User-Agent": "OverseerMediaBot/1.0"},
+        ) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            text = await r.text()
+    except Exception as e:
+        raise RuntimeError(f"DeviantArt GIF search: {str(e)[:120]}") from e
+
+    text = text.replace(r"\u002F", "/").replace(r"\/", "/")
+    patterns = (
+        r"https://images-wixmp-[^\"'\\\s]+",
+        r"https://img[0-9]+\.deviantart\.net/[^\"'\\\s]+",
+    )
+    urls: list[str] = []
+    for pattern in patterns:
+        for url in re.findall(pattern, text):
+            url = html_lib.unescape(url).rstrip(".,)")
+            if url not in urls:
+                urls.append(url)
+    if not urls:
+        raise RuntimeError("DeviantArt returned no direct GIF URLs")
+    return urls[:want]
+
+
+async def deviantart_images(query: str, want: int) -> list[str]:
+    """Extract image CDN URLs from DeviantArt's public image search page."""
+    s = await session()
+    try:
+        async with s.get(
+            "https://www.deviantart.com/search",
+            params={"q": query},
+            headers={"User-Agent": "OverseerMediaBot/1.0"},
+        ) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            text = await r.text()
+    except Exception as e:
+        raise RuntimeError(f"DeviantArt image search: {str(e)[:120]}") from e
+
+    text = text.replace(r"\u002F", "/").replace(r"\/", "/")
+    patterns = (
+        r"https://images-wixmp-[^\"'\\\s]+",
+        r"https://img[0-9]+\.deviantart\.net/[^\"'\\\s]+",
+    )
+    urls: list[str] = []
+    for pattern in patterns:
+        for url in re.findall(pattern, text):
+            url = html_lib.unescape(url).rstrip(".,)")
+            if url not in urls:
+                urls.append(url)
+    if not urls:
+        raise RuntimeError("DeviantArt returned no direct image URLs")
+    return urls[:want]
+
+
+async def rule34_gifs(query: str, want: int) -> list[str]:
+    """Query Rule34's public post API for animated GIF file URLs."""
+    return await booru_search("Rule34", "https://api.rule34.xxx/index.php", query, want, gifs_only=True)
+
+
+async def rule34_images(query: str, want: int) -> list[str]:
+    """Query Rule34's public post API for image file URLs."""
+    return await booru_search("Rule34", "https://api.rule34.xxx/index.php", query, want)
+
+
+async def rule34_videos(query: str, want: int) -> list[str]:
+    """Query Rule34 for posts tagged as video and return direct file URLs."""
+    return await booru_search("Rule34", "https://api.rule34.xxx/index.php", f"{query} video",
+                              max(want * 10, 100))
+
+
+async def booru_videos(name: str, endpoint: str, query: str, want: int) -> list[str]:
+    return await booru_search(name, endpoint, f"{query} video", max(want * 10, BOORU_SEARCH_POOL))
+
+
+async def youtube_videos(query: str, want: int) -> list[str]:
+    """Search YouTube without an API key using yt-dlp's search extractor."""
+    def run() -> list[str]:
+        import yt_dlp
+        options = {"quiet": True, "skip_download": True, "extract_flat": True, "noplaylist": True}
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(f"ytsearch{want}:{query}", download=False)
+        return [entry["webpage_url"] for entry in (info.get("entries") or []) if entry.get("webpage_url")]
+
+    try:
+        return await asyncio.to_thread(run)
+    except Exception as e:
+        raise RuntimeError(f"YouTube: {str(e)[:120]}") from e
+
+
+async def pmvhaven_videos(query: str, want: int) -> list[str]:
+    """Find PMVHaven video pages and direct media URLs."""
+    s = await session()
+    pages = (
+        f"https://pmvhaven.com/?s={quote_plus(query)}",
+        f"https://pmvhaven.com/search/{quote_plus(query)}/",
+    )
+    urls: list[str] = []
+    for page in pages:
+        try:
+            async with s.get(page, headers={"User-Agent": UA}) as r:
+                if r.status != 200:
+                    continue
+                text = await r.text()
+        except Exception:
+            continue
+        text = (html_lib.unescape(text)
+                .replace(r"\u002F", "/")
+                .replace(r"\/", "/"))
+        candidates = re.findall(
+            r"(?:(?:https?:)?//)[^\"'<>\s]+(?:\.(?:mp4|webm|mov|m4v|avi|mkv|wmv)(?:\?[^\"'<>\s]*)?|/[^\"'<>\s]*)",
+            text, re.I)
+        for raw_url in candidates:
+            url = urljoin("https://pmvhaven.com/", raw_url)
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                continue
+            if is_pmvhaven_url(url) and any(part in parsed.path.lower() for part in ("/search", "/tag/", "/category/")):
+                continue
+            if url not in urls:
+                urls.append(url)
+                if len(urls) >= want:
+                    return urls
+    if not urls:
+        raise RuntimeError("PMVHaven returned no video candidates")
+    return urls
+
+
+async def rule34video_videos(query: str, want: int) -> list[str]:
+    """Find Rule34Video pages and direct media URLs from its public search page."""
+    s = await session()
+    search_url = f"https://rule34video.com/search/{quote_plus(query)}/"
+    try:
+        async with s.get(search_url, headers={"User-Agent": UA}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"HTTP {r.status}")
+            text = (html_lib.unescape(await r.text())
+                    .replace(r"\u002F", "/")
+                    .replace(r"\/", "/"))
+    except Exception as e:
+        raise RuntimeError(f"Rule34Video: {str(e)[:120]}") from e
+    candidates = re.findall(
+        r"https?://rule34video\.com/[^\"'<>\s]+|https?://[^\"'<>\s]+\.(?:mp4|webm|mov|m4v)(?:\?[^\"'<>\s]*)?",
+        text,
+        re.I,
+    )
+    urls: list[str] = []
+    for url in candidates:
+        url = url.rstrip(".,);]")
+        if url not in urls:
+            urls.append(url)
+        if len(urls) >= want:
+            break
+    if not urls:
+        raise RuntimeError("Rule34Video returned no video candidates")
+    return urls
+
+
+async def download_external_video(url: str) -> bytes:
+    def run() -> bytes:
+        import yt_dlp
+        with tempfile.TemporaryDirectory() as directory:
+            output = str(Path(directory) / "video.%(ext)s")
+            options = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "retries": 1,
+                "fragment_retries": 1,
+                "socket_timeout": 30,
+                "format": "best[filesize<8M]/bestvideo[filesize<8M]+bestaudio[filesize<8M]",
+                "outtmpl": output,
+                "max_filesize": MAX_BYTES,
+                "merge_output_format": "mp4",
+            }
+            with yt_dlp.YoutubeDL(options) as ydl:
+                ydl.download([url])
+            files = list(Path(directory).glob("video.*"))
+            if not files:
+                raise RuntimeError("Video downloader did not produce a video file")
+            return files[0].read_bytes()
+
+    return await asyncio.to_thread(run)
+
+
+async def booru_search(name: str, endpoint: str, query: str, want: int,
+                       gifs_only: bool = False) -> list[str]:
+    tags = " ".join(query.split())
+    if gifs_only and "animated_gif" not in tags.lower():
+        tags += " animated_gif"
+    limit = min(max(want, BOORU_SEARCH_POOL), 1000)
+    variants = [tags]
+    words = query.split()
+    plain_tags = " ".join(words)
+    if words and words[-1] in {"video", "animated_gif"} and len(words) > 1:
+        underscored = "_".join(words[:-1]) + " " + words[-1]
+    else:
+        underscored = "_".join(words)
+    if underscored and underscored != plain_tags:
+        variants.append(underscored + (" animated_gif" if gifs_only else ""))
+    all_posts = []
+    failures = []
+    user_agent = (
+        "OverseerMediaBot/1.0 (https://github.com/HyperEscanorSimp/discordImageBot)"
+        if "e621.net" in endpoint else "OverseerMediaBot/1.0"
+    )
+    for variant in dict.fromkeys(variants):
+        params = {"limit": str(limit), "tags": variant}
+        if any(host in endpoint for host in ("gelbooru", "rule34", "safebooru")):
+            params.update({"page": "dapi", "s": "post", "q": "index", "json": "1"})
+        try:
+            async with (await session()).get(endpoint, params=params, headers={"User-Agent": user_agent}) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
+                data = await r.json(content_type=None)
+            posts = data if isinstance(data, list) else data.get("posts", []) if isinstance(data, dict) else []
+            all_posts.extend(posts)
+        except Exception as e:
+            failures.append(str(e)[:120])
+    if not all_posts and failures:
+        raise RuntimeError(f"{name}: {failures[0]}")
+
+    urls = []
+    for item in all_posts:
+        if isinstance(item, dict):
+            file_info = item.get("file") if isinstance(item.get("file"), dict) else {}
+            url = (item.get("file_url") or item.get("large_file_url") or item.get("source")
+                   or file_info.get("url"))
+            size = item.get("file_size") or file_info.get("size")
+            if url and url not in urls and media_size_allowed(size):
+                urls.append(url)
+    return urls
+
+
+async def collect_search_sources(sources, errors: Optional[list[str]] = None) -> list[str]:
+    results = await asyncio.gather(*(source for _, source in sources), return_exceptions=True)
+    source_results: list[list[str]] = []
+    for (name, _), result in zip(sources, results):
+        if isinstance(result, Exception):
+            if errors is not None:
+                errors.append(f"{name} unavailable")
+            log.info("%s failed: %s", name, result)
+            source_results.append([])
+        else:
+            source_results.append(result)
+    # Interleave providers so an early source cannot consume the entire post target.
+    urls: list[str] = []
+    for index in range(max((len(result) for result in source_results), default=0)):
+        for result in source_results:
+            if index < len(result):
+                urls.append(result[index])
+    return urls
+
+
+async def image_candidates(query: str, want: int, errors: Optional[list[str]] = None) -> AsyncIterator[str]:
     seen = set()
-    for source in (lambda: ddgs_images(query, want), lambda: bing_images(query, want), lambda: commons_search(query, want)):
-        for u in await source():
-            if u not in seen:
-                seen.add(u)
-                yield u
+    sources = (
+        ("image search", ddgs_images(query, want)),
+        ("Bing", bing_images(query, want)),
+        ("Wikimedia Commons", commons_search(query, want)),
+        ("DeviantArt", deviantart_images(query, want)),
+        ("Rule34", rule34_images(query, want)),
+        ("Gelbooru", booru_search("Gelbooru", "https://gelbooru.com/index.php", query, want)),
+        ("Danbooru", booru_search("Danbooru", "https://danbooru.donmai.us/posts.json", query, want)),
+        ("e621", booru_search("e621", "https://e621.net/posts.json", query, want)),
+        ("Yande.re", booru_search("Yande.re", "https://yande.re/post.json", query, want)),
+        ("Konachan", booru_search("Konachan", "https://konachan.com/post.json", query, want)),
+        ("Safebooru", booru_search("Safebooru", "https://safebooru.org/index.php", query, want)),
+        ("Xbooru", booru_search("Xbooru", "https://xbooru.com/index.php", query, want)),
+        ("Realbooru", booru_search("Realbooru", "https://realbooru.com/index.php", query, want)),
+        ("TBIB", booru_search("TBIB", "https://tbib.org/index.php", query, want)),
+        ("HypnoHub", booru_search("HypnoHub", "https://hypnohub.net/post.json", query, want)),
+    )
+    for u in await collect_search_sources(sources, errors):
+        if u not in seen:
+            seen.add(u)
+            yield u
 
 
-async def gif_candidates(query: str, want: int) -> AsyncIterator[str]:
+async def gif_candidates(query: str, want: int, errors: Optional[list[str]] = None) -> AsyncIterator[str]:
     seen = set()
     q = query if "gif" in query.lower() else f"{query} gif"
     sources = (
-        ddgs_gifs(query, want),
-        bing_images(q, want, gifs_only=True),
-        tenor_gifs(query, want),
-        commons_search(query, want, gifs_only=True),
+        ("image search", ddgs_gifs(query, want)),
+        ("Bing", bing_images(q, want, gifs_only=True)),
+        ("Tenor", tenor_gifs(query, want)),
+        ("Wikimedia Commons", commons_search(query, want, gifs_only=True)),
+        ("DeviantArt", deviantart_gifs(query, want)),
+        ("Rule34", rule34_gifs(query, want)),
+        ("Gelbooru", booru_search("Gelbooru", "https://gelbooru.com/index.php", query, want, gifs_only=True)),
+        ("Danbooru", booru_search("Danbooru", "https://danbooru.donmai.us/posts.json", query, want, gifs_only=True)),
+        ("e621", booru_search("e621", "https://e621.net/posts.json", query, want, gifs_only=True)),
+        ("Yande.re", booru_search("Yande.re", "https://yande.re/post.json", query, want, gifs_only=True)),
+        ("Konachan", booru_search("Konachan", "https://konachan.com/post.json", query, want, gifs_only=True)),
+        ("Safebooru", booru_search("Safebooru", "https://safebooru.org/index.php", query, want, gifs_only=True)),
+        ("Xbooru", booru_search("Xbooru", "https://xbooru.com/index.php", query, want, gifs_only=True)),
+        ("Realbooru", booru_search("Realbooru", "https://realbooru.com/index.php", query, want, gifs_only=True)),
+        ("TBIB", booru_search("TBIB", "https://tbib.org/index.php", query, want, gifs_only=True)),
+        ("HypnoHub", booru_search("HypnoHub", "https://hypnohub.net/post.json", query, want, gifs_only=True)),
     )
-    # Run every source rather than treating later providers as fallbacks.
-    results = await asyncio.gather(*sources, return_exceptions=True)
-    for result in results:
-        if isinstance(result, Exception):
-            log.info("GIF source failed: %s", result)
-            continue
-        for u in result:
-            if u not in seen:
-                seen.add(u)
-                yield u
+    for u in await collect_search_sources(sources, errors):
+        if u not in seen:
+            seen.add(u)
+            yield u
+
+# ---------------------------------------------------------------- /video search
+
+async def video_candidates(query: str, want: int, errors: Optional[list[str]] = None) -> AsyncIterator[str]:
+    sources = (
+        ("Rule34", rule34_videos(query, want)),
+        ("Gelbooru", booru_videos("Gelbooru", "https://gelbooru.com/index.php", query, want)),
+        ("Danbooru", booru_videos("Danbooru", "https://danbooru.donmai.us/posts.json", query, want)),
+        ("e621", booru_videos("e621", "https://e621.net/posts.json", query, want)),
+        ("Yande.re", booru_videos("Yande.re", "https://yande.re/post.json", query, want)),
+        ("Konachan", booru_videos("Konachan", "https://konachan.com/post.json", query, want)),
+        ("Xbooru", booru_videos("Xbooru", "https://xbooru.com/index.php", query, want)),
+        ("Realbooru", booru_videos("Realbooru", "https://realbooru.com/index.php", query, want)),
+        ("TBIB", booru_videos("TBIB", "https://tbib.org/index.php", query, want)),
+        ("HypnoHub", booru_videos("HypnoHub", "https://hypnohub.net/post.json", query, want)),
+        ("Rule34Video", rule34video_videos(query, want)),
+        ("PMVHaven", pmvhaven_videos(query, want)),
+        ("YouTube", youtube_videos(query, want)),
+    )
+    seen: set[str] = set()
+    for url in await collect_search_sources(sources, errors):
+        if url not in seen:
+            seen.add(url)
+            yield url
+
 
 # ---------------------------------------------------------------- /grab helpers
 
@@ -951,11 +1355,15 @@ async def prepare(interaction: discord.Interaction) -> Poster:
 @bot.tree.command(name="grab", description="Grab image(s) from a webpage, direct image, or YouTube URL.", guild=GUILD)
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(url="Public webpage, direct image, or YouTube URL",
-                       count="How many unique images to pull (default 1, no maximum)",
+                       count="How many unique images to pull (default 1, maximum 20)",
                        timestamp="For YouTube: frame time, e.g. 1:23 or 00:01:23")
-async def grab(interaction: discord.Interaction, url: str, count: app_commands.Range[int, 1, None] = 1,
+async def grab(interaction: discord.Interaction, url: str, count: app_commands.Range[int, 1, 20] = 1,
                timestamp: Optional[str] = None):
     if not await guard(interaction):
+        return
+    url = url.strip()
+    if not url:
+        await interaction.response.send_message("Please provide a URL.", ephemeral=True)
         return
     try:
         await assert_safe_url(url)
@@ -1042,30 +1450,46 @@ async def screenshot(interaction: discord.Interaction, url: str, full_page: bool
             await interaction.followup.send(f"Screenshot failed: {type(e).__name__}: {str(e)[:200]}")
 
 
-@bot.tree.command(name="search", description="Search and post images or GIFs.", guild=GUILD)
+@bot.tree.command(name="search", description="Search and post images, GIFs, or videos.", guild=GUILD)
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(query="What to search for", kind="Images or GIFs (default Images)",
-                       count="How many unique results to post (default 1, no maximum)")
+@app_commands.describe(query="What to search for", kind="Images, GIFs, or videos (default Images)",
+                       count="How many unique results to post (default 1, maximum 20)")
 @app_commands.rename(kind="type")
 @app_commands.choices(kind=[app_commands.Choice(name="Images", value="images"),
-                            app_commands.Choice(name="GIFs", value="gifs")])
+                             app_commands.Choice(name="GIFs", value="gifs"),
+                             app_commands.Choice(name="Videos", value="videos")])
 async def search(interaction: discord.Interaction, query: str,
                  kind: Optional[app_commands.Choice[str]] = None,
-                 count: app_commands.Range[int, 1, None] = 1):
+                 count: app_commands.Range[int, 1, 20] = 1):
     if not await guard(interaction):
+        return
+    query = query.strip()
+    if not query:
+        await interaction.response.send_message("Please provide a search query.", ephemeral=True)
         return
     await interaction.response.defer(thinking=True)
     gifs = bool(kind and kind.value == "gifs")
+    videos = bool(kind and kind.value == "videos")
     async with lock_for(interaction.channel_id):
         await scan_channel_history(interaction.channel, interaction.channel_id)
-        poster = Poster(interaction, int(count), "GIF" if gifs else "image")
+        poster = Poster(interaction, int(count), "video" if videos else ("GIF" if gifs else "image"))
         try:
             want = max(40, int(count) * 3)
-            gen = gif_candidates(query, want) if gifs else image_candidates(query, want)
+            source_errors: list[str] = []
+            gen = (video_candidates(query, want, source_errors) if videos else
+                   gif_candidates(query, want, source_errors) if gifs else
+                   image_candidates(query, want, source_errors))
             async for u in gen:
                 if poster.done:
                     break
-                await poster.consider_url(u, require_gif=gifs)
+                if videos:
+                    await poster.consider_video_url(u)
+                else:
+                    await poster.consider_url(u, require_gif=gifs)
+            if source_errors:
+                poster.notes.extend(f"{error}." for error in source_errors[:4])
+                if len(source_errors) > 4:
+                    poster.notes.append(f"{len(source_errors) - 4} more sources unavailable.")
             await poster.flush()
             if poster.messages_sent == 0:
                 await interaction.followup.send("No new results posted. " + poster.summary())

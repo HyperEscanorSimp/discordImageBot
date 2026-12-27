@@ -23,7 +23,7 @@ python bot.py
 
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
-- `/search` — Search and post images or GIFs. GIF searches query Google, Yandex, Yahoo, Brave, DuckDuckGo, Bing, Tenor, and Wikimedia Commons. Optional `type` (`Images` or `GIFs`) and `count`.
+- `/search` — Search and post images, GIFs, or videos. Image and GIF searches query the general providers plus DeviantArt, Rule34, Gelbooru, Danbooru, e621, Yande.re, Konachan, Safebooru, Xbooru, Realbooru, TBIB, and HypnoHub; video searches query Rule34, Rule34Video, Gelbooru, Danbooru, e621, Yande.re, Konachan, Xbooru, Realbooru, TBIB, HypnoHub, PMVHaven, and YouTube and upload the downloaded files. Failed optional sources are skipped and reported in a compact summary. Optional `type` (`Images`, `GIFs`, or `Videos`) and `count` (1–20).
 
 ## Automatic checks and updates
 
