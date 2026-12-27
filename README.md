@@ -24,3 +24,22 @@ python bot.py
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
 - `/search` — Search and post SFW images or GIFs. Optional `type` (`Images` or `GIFs`) and `count`.
+
+## Automatic checks and updates
+
+These scripts run without an AI in the loop. You can inspect and run them yourself.
+
+- `check_bot.py` — Standalone validator for `bot.py` (optional path argument, default `./bot.py`). It checks Python syntax, rejects hardcoded Discord tokens or secret literals, and confirms the SFW/NSFW filters and SafeSearch settings are still active. Exit code `0` means pass.
+
+```bash
+python3 check_bot.py bot.py
+```
+
+- `auto_update.sh` — Polls `refs/heads/main` on GitHub with `git ls-remote` every `POLL_INTERVAL` seconds (default `60`). When `main` moves, it downloads `bot.py` (and `requirements.txt` if present), runs the local `check_bot.py`, and deploys only if the check passes. Failed checks are logged to `auto_update.log` and the running bot is left unchanged. The updater never overwrites `.env`, `posted.db`, `start.sh`, `stop.sh`, or `check_bot.py`.
+
+```bash
+./auto_update.sh
+POLL_INTERVAL=120 ./auto_update.sh
+```
+
+- `.github/workflows/check.yml` — GitHub Actions workflow that runs `python3 check_bot.py bot.py` on every push to `main` and on every pull request.

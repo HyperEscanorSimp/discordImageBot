@@ -7,3 +7,7 @@ bot.log
 bot.pid
 chrome-profile/
 uploads/
+.vs/
+auto_update.log
+.auto_update_state
+
