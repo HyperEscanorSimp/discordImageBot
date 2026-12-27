@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import AsyncIterator, Optional
-from urllib.parse import parse_qsl, quote_plus, unquote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 import discord
@@ -441,24 +441,13 @@ async def scan_channel_history(channel, channel_id: int) -> None:
 
 # ---------------------------------------------------------------- search backends
 
-NSFW_TERMS = re.compile(
-    r"\b(porn\w*|xxx|nsfw|sex|sexy|nude\w*|naked|hentai|erotic\w*|milf|boobs?|tits|pussy|dick|cock|"
-    r"blowjob|anal|fetish|lingerie|bikini\s*babe|onlyfans|escort|cum|orgasm|bdsm|topless|playboy)\b",
-    re.I,
-)
-
-
-def looks_nsfw(*texts: Optional[str]) -> bool:
-    return any(t and NSFW_TERMS.search(unquote(t)) for t in texts)
-
-
 async def ddgs_images(query: str, want: int) -> list[str]:
     def run():
         from ddgs import DDGS
         out = []
         for backend in ("duckduckgo", "bing", "auto"):
             try:
-                res = DDGS().images(query, safesearch="on", max_results=want, backend=backend)
+                res = DDGS().images(query, max_results=want, backend=backend)
                 out = [r for r in res if r.get("image")]
                 if out:
                     break
@@ -470,7 +459,7 @@ async def ddgs_images(query: str, want: int) -> list[str]:
     except Exception as e:
         log.info("ddgs failed: %s", e)
         return []
-    return [r["image"] for r in res if not looks_nsfw(r.get("title"), r.get("image"), r.get("url"))]
+    return [r["image"] for r in res]
 
 
 async def commons_search(query: str, want: int, gifs_only: bool = False) -> list[str]:
@@ -502,8 +491,6 @@ async def commons_search(query: str, want: int, gifs_only: bool = False) -> list
                 continue
             if gifs_only and mime != "image/gif":
                 continue
-            if looks_nsfw(p.get("title"), u):
-                continue
             urls.append(u)
         if "continue" not in data:
             break
@@ -512,18 +499,17 @@ async def commons_search(query: str, want: int, gifs_only: bool = False) -> list
 
 
 async def bing_images(query: str, want: int, gifs_only: bool = False) -> list[str]:
-    """Bing image search with strict SafeSearch (adlt=strict + ADLT=STRICT cookie)."""
+    """Bing image search."""
     s = await session()
     urls: list[str] = []
     first = 1
     seen = set()
     while len(urls) < want and first < 1000:
-        params = {"q": query, "async": "1", "first": str(first), "count": "35", "adlt": "strict"}
+        params = {"q": query, "async": "1", "first": str(first), "count": "35"}
         if gifs_only:
             params["qft"] = "+filterui:photo-animatedgif"
         try:
-            async with s.get("https://www.bing.com/images/async", params=params,
-                             headers={"Cookie": "ADLT=STRICT; SRCHHPGUSR=ADLT=STRICT"}) as r:
+            async with s.get("https://www.bing.com/images/async", params=params) as r:
                 text = await r.text()
         except Exception as e:
             log.info("bing failed: %s", e)
@@ -539,8 +525,6 @@ async def bing_images(query: str, want: int, gifs_only: bool = False) -> list[st
             if not u or u in seen:
                 continue
             seen.add(u)
-            if looks_nsfw(meta.get("t"), u, meta.get("purl")):
-                continue
             if gifs_only and ".gif" not in u.lower():
                 continue
             urls.append(u)
@@ -563,7 +547,7 @@ async def tenor_gifs(query: str, want: int) -> list[str]:
         return []
     urls = []
     for u in re.findall(r'https://media[0-9]?\.tenor\.com/[^"\\\s]+\.gif', text):
-        if u not in urls and not looks_nsfw(u):
+        if u not in urls:
             urls.append(u)
     return urls[:want]
 
@@ -1021,7 +1005,7 @@ async def screenshot(interaction: discord.Interaction, url: str, full_page: bool
             await interaction.followup.send(f"Screenshot failed: {type(e).__name__}: {str(e)[:200]}")
 
 
-@bot.tree.command(name="search", description="Search and post SFW images or GIFs.", guild=GUILD)
+@bot.tree.command(name="search", description="Search and post images or GIFs.", guild=GUILD)
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(query="What to search for", kind="Images or GIFs (default Images)",
                        count="How many unique results to post (default 1, no maximum)")
@@ -1032,9 +1016,6 @@ async def search(interaction: discord.Interaction, query: str,
                  kind: Optional[app_commands.Choice[str]] = None,
                  count: app_commands.Range[int, 1, None] = 1):
     if not await guard(interaction):
-        return
-    if looks_nsfw(query):
-        await interaction.response.send_message("Only SFW searches are allowed.", ephemeral=True)
         return
     await interaction.response.defer(thinking=True)
     gifs = bool(kind and kind.value == "gifs")
