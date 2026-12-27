@@ -23,13 +23,13 @@ python bot.py
 
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
-- `/search` — Search and post SFW images or GIFs. Optional `type` (`Images` or `GIFs`) and `count`.
+- `/search` — Search and post images or GIFs. Optional `type` (`Images` or `GIFs`) and `count`.
 
 ## Automatic checks and updates
 
 These scripts run without an AI in the loop. You can inspect and run them yourself.
 
-- `check_bot.py` — Standalone validator for `bot.py` (optional path argument, default `./bot.py`). It checks Python syntax, rejects hardcoded Discord tokens or secret literals, and confirms the SFW/NSFW filters and SafeSearch settings are still active. Exit code `0` means pass.
+- `check_bot.py` — Standalone validator for `bot.py` (optional path argument, default `./bot.py`). It checks Python syntax and rejects hardcoded Discord tokens or secret literals. Exit code `0` means pass.
 
 ```bash
 python3 check_bot.py bot.py

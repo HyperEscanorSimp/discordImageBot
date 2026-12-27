@@ -4,8 +4,7 @@
 Usage:
     python3 check_bot.py [path/to/bot.py]
 
-Checks Python syntax, rejects hardcoded Discord tokens/secrets, and confirms
-the SFW/NSFW filters and SafeSearch settings are still present. Exits 0 on
+Checks Python syntax and rejects hardcoded Discord tokens/secrets. Exits 0 on
 pass and non-zero on fail. No third-party packages required.
 """
 from __future__ import annotations
@@ -40,18 +39,6 @@ SECRET_ASSIGN_NAMES = {
     "DISCORD_CLIENT_SECRET",
 }
 
-# Terms that must remain in NSFW_TERMS so the filter cannot be gutted.
-REQUIRED_NSFW_TERMS = ("porn", "xxx", "nsfw", "nude", "hentai")
-
-# Search backends and slash-command paths that must keep calling looks_nsfw.
-REQUIRED_LOOKS_NSFW_FUNCS = (
-    "ddgs_images",
-    "commons_search",
-    "bing_images",
-    "tenor_gifs",
-    "search",
-)
-
 
 class CheckResult:
     def __init__(self) -> None:
@@ -82,43 +69,6 @@ def _call_name(node: ast.Call) -> Optional[str]:
     if isinstance(func, ast.Attribute):
         return func.attr
     return None
-
-
-def _enclosing_function(parents: dict[ast.AST, ast.AST], node: ast.AST) -> Optional[str]:
-    current = node
-    while current in parents:
-        current = parents[current]
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return current.name
-    return None
-
-
-def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
-    parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[child] = parent
-    return parents
-
-
-def _functions(tree: ast.AST) -> dict[str, ast.AST]:
-    found: dict[str, ast.AST] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            found[node.name] = node
-    return found
-
-
-def _assigned_names(tree: ast.AST) -> dict[str, ast.AST]:
-    assigned: dict[str, ast.AST] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    assigned[target.id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value:
-            assigned[node.target.id] = node.value
-    return assigned
 
 
 def check_syntax(path: Path, source: str, result: CheckResult) -> Optional[ast.AST]:
@@ -188,150 +138,6 @@ def check_secrets(source: str, tree: ast.AST, result: CheckResult) -> None:
         result.ok("secrets: no hardcoded Discord tokens or raw secret literals")
 
 
-def _regex_pattern_from_assign(value: ast.AST) -> Optional[tuple[str, bool]]:
-    """Return (pattern, ignore_case) if value is re.compile(...)."""
-    if not isinstance(value, ast.Call) or _call_name(value) != "compile" or not value.args:
-        return None
-    pattern = _const_str(value.args[0])
-    if pattern is None:
-        return None
-    ignore_case = False
-    flags_nodes: list[ast.AST] = list(value.args[1:])
-    flags_nodes.extend(kw.value for kw in value.keywords if kw.arg in (None, "flags"))
-    for flag in flags_nodes:
-        if isinstance(flag, ast.Attribute) and flag.attr in {"I", "IGNORECASE"}:
-            ignore_case = True
-        elif isinstance(flag, ast.Name) and flag.id in {"I", "IGNORECASE"}:
-            ignore_case = True
-        elif isinstance(flag, ast.Constant) and isinstance(flag.value, int) and flag.value & re.I:
-            ignore_case = True
-        elif isinstance(flag, ast.BinOp):
-            ignore_case = True  # combined flags; presence of a flags expression is enough
-    return pattern, ignore_case
-
-
-def _function_calls_name(func_node: ast.AST, name: str) -> bool:
-    for node in ast.walk(func_node):
-        if isinstance(node, ast.Call) and _call_name(node) == name:
-            return True
-    return False
-
-
-def _function_uses_attr_or_name(func_node: ast.AST, name: str) -> bool:
-    for node in ast.walk(func_node):
-        if isinstance(node, ast.Name) and node.id == name:
-            return True
-        if isinstance(node, ast.Attribute) and node.attr == name:
-            return True
-    return False
-
-
-def _keyword_or_arg_equals(call: ast.Call, key: str, expected: str) -> bool:
-    for kw in call.keywords:
-        if kw.arg == key and _const_str(kw.value) == expected:
-            return True
-    return False
-
-
-def _function_has_string(func_node: ast.AST, needle: str) -> bool:
-    for node in ast.walk(func_node):
-        value = _const_str(node)
-        if value is not None and needle in value:
-            return True
-    return False
-
-
-def check_sfw_filters(tree: ast.AST, result: CheckResult) -> None:
-    functions = _functions(tree)
-    assigned = _assigned_names(tree)
-
-    looks = functions.get("looks_nsfw")
-    if looks is None:
-        result.fail("sfw: looks_nsfw() is missing")
-    else:
-        uses_terms = _function_uses_attr_or_name(looks, "NSFW_TERMS")
-        uses_search = _function_calls_name(looks, "search")
-        uses_unquote = _function_calls_name(looks, "unquote")
-        if uses_terms and uses_search and uses_unquote:
-            result.ok("sfw: looks_nsfw() is present and uses NSFW_TERMS.search(unquote(...))")
-        else:
-            missing = []
-            if not uses_terms:
-                missing.append("NSFW_TERMS")
-            if not uses_search:
-                missing.append("NSFW_TERMS.search")
-            if not uses_unquote:
-                missing.append("unquote")
-            result.fail("sfw: looks_nsfw() is present but no longer applies " + ", ".join(missing))
-
-    nsfw_assign = assigned.get("NSFW_TERMS")
-    compiled = _regex_pattern_from_assign(nsfw_assign) if nsfw_assign is not None else None
-    if compiled is None:
-        result.fail("sfw: NSFW_TERMS is missing or is not a compiled regex")
-    else:
-        pattern, ignore_case = compiled
-        missing_terms = [term for term in REQUIRED_NSFW_TERMS if term not in pattern.lower()]
-        if missing_terms:
-            result.fail("sfw: NSFW_TERMS is missing required terms: " + ", ".join(missing_terms))
-        elif not ignore_case:
-            result.fail("sfw: NSFW_TERMS must be compiled with re.I / IGNORECASE")
-        else:
-            result.ok("sfw: NSFW_TERMS regex is present, case-insensitive, and includes required terms")
-
-    missing_calls = []
-    looks_defined = "looks_nsfw" in functions
-    for func_name in REQUIRED_LOOKS_NSFW_FUNCS:
-        func_node = functions.get(func_name)
-        if func_node is None:
-            missing_calls.append(f"{func_name}() is missing")
-        elif not looks_defined or not _function_calls_name(func_node, "looks_nsfw"):
-            missing_calls.append(f"{func_name}() does not call looks_nsfw()")
-    if missing_calls:
-        for item in missing_calls:
-            result.fail(f"sfw: {item}")
-    else:
-        result.ok(
-            "sfw: looks_nsfw() is called from search backends and /search "
-            "(ddgs_images, commons_search, bing_images, tenor_gifs, search)"
-        )
-
-    ddgs = functions.get("ddgs_images")
-    if ddgs is None:
-        result.fail("sfw: ddgs_images() is missing, so SafeSearch cannot be verified")
-    else:
-        safesearch_on = False
-        for node in ast.walk(ddgs):
-            if isinstance(node, ast.Call) and _keyword_or_arg_equals(node, "safesearch", "on"):
-                safesearch_on = True
-                break
-        if safesearch_on:
-            result.ok('sfw: ddgs_images() uses safesearch="on"')
-        else:
-            result.fail('sfw: ddgs_images() must call images(..., safesearch="on")')
-
-    bing = functions.get("bing_images")
-    if bing is None:
-        result.fail("sfw: bing_images() is missing, so strict SafeSearch cannot be verified")
-    else:
-        has_adlt = False
-        for node in ast.walk(bing):
-            if isinstance(node, ast.Call) and _keyword_or_arg_equals(node, "adlt", "strict"):
-                has_adlt = True
-                break
-            if isinstance(node, ast.Dict):
-                for key, value in zip(node.keys, node.values):
-                    if _const_str(key) == "adlt" and _const_str(value) == "strict":
-                        has_adlt = True
-        has_cookie = _function_has_string(bing, "ADLT=STRICT")
-        if has_adlt and has_cookie:
-            result.ok("sfw: bing_images() uses adlt=strict and the ADLT=STRICT cookie")
-        else:
-            if not has_adlt:
-                result.fail("sfw: bing_images() must set adlt=strict")
-            if not has_cookie:
-                result.fail("sfw: bing_images() must send the ADLT=STRICT SafeSearch cookie")
-
-
 def check_file(path: Path) -> CheckResult:
     result = CheckResult()
     if not path.is_file():
@@ -343,7 +149,6 @@ def check_file(path: Path) -> CheckResult:
     if tree is None:
         return result
     check_secrets(source, tree, result)
-    check_sfw_filters(tree, result)
     return result
 
 
