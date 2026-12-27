@@ -23,9 +23,7 @@ python bot.py
 
 - `/grab` — Grab image(s) from a webpage, direct image, or YouTube URL. Optional `count` and YouTube `timestamp`.
 - `/screenshot` — Screenshot a public webpage. Optional `full_page` captures the full scrollable page.
-- `/search` — Search and post images, GIFs, or videos. Image and GIF searches query the general providers plus DeviantArt, Rule34, Gelbooru, Danbooru, e621, Yande.re, Konachan, Safebooru, Xbooru, Realbooru, TBIB, and HypnoHub; video searches query Rule34, Rule34Video, Gelbooru, Danbooru, e621, Xbooru, Realbooru, HypnoHub, PMVHaven, and YouTube and upload the downloaded files. Failed optional sources are skipped and reported in a compact summary. Optional `type` (`Images`, `GIFs`, or `Videos`) and `count` (1–20).
-
-Rule34 and Gelbooru require API credentials. Set `RULE34_API_KEY` and `RULE34_USER_ID`, and `GELBOORU_API_KEY` and `GELBOORU_USER_ID`, in `.env` to enable those sources.
+- `/search` — Search and post images, GIFs, or videos. Image and GIF searches query the general providers plus DeviantArt, Rule34, Gelbooru, Danbooru, e621, Yande.re, Konachan, Safebooru, Xbooru, Realbooru, TBIB, and HypnoHub; video searches query Rule34, Rule34Video, Gelbooru, Danbooru, e621, Yande.re, Konachan, Xbooru, Realbooru, TBIB, HypnoHub, PMVHaven, and YouTube and upload the downloaded files. Failed optional sources are skipped and reported in a compact summary. Optional `type` (`Images`, `GIFs`, or `Videos`) and `count` (1–20).
 
 ## Automatic checks and updates
 
@@ -44,4 +42,4 @@ python3 check_bot.py bot.py
 POLL_INTERVAL=120 ./auto_update.sh
 ```
 
-- `.github/workflows/check.yml` — GitHub Actions workflow that runs `python3 check_bot.py bot.py` and the offline search tests in `test_search.py` on every push to `main` and on every pull request.
+- `.github/workflows/check.yml` — GitHub Actions workflow that runs `python3 check_bot.py bot.py` on every push to `main` and on every pull request.

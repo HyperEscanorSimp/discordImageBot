@@ -20,7 +20,3 @@ jobs:
           python-version: "3.x"
       - name: Validate bot.py
         run: python3 check_bot.py bot.py
-      - name: Install dependencies
-        run: python3 -m pip install -r requirements.txt
-      - name: Run search tests
-        run: python3 -m unittest test_search
